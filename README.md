@@ -65,18 +65,23 @@ const RAIL_Y  = 4.1                          // Y of carrier rail (cable anchor 
 const REST_LEN = 0.8                         // Cable paid out when docked at the rail
 const BOTTOM_Y = FLOOR_Y + 1.72              // Claw body's lowest point (see prong-arc note)
 const MAX_LEN = RAIL_Y - BOTTOM_Y + 0.6      // ≈ 5.48 — travel + 0.6 settle slack at the bottom
-const CLAW_SPD = 0.02                        // Carrier max lateral speed per frame
-const CAR_ACC = 0.0018                       // Carrier acceleration per frame (inertia)
-const DROP_SPD = 0.04                        // Winch payout/reel speed per frame
-const DROP_ACC = 0.002                       // Winch spin-up accel (must stay < g/60² ≈ 0.0027)
-const K_CABLE = 1200                         // Cable stiffness — stretch ≈0.025 at full load
-const D_CABLE = 50                           // Cable radial damping (ζ ≈ 0.42)
-const SWING_DAMP = 1.6                       // Tangential damping — swing dies in a few periods (heavy feel)
-const T_MAX = 150                            // Winch stall force in N — MUST exceed peak swing tension ≈3·m·g ≈ 88 N
+const CLAW_SPD = 2.4                         // Carrier speed target in world units / sec
+const CAR_ACCEL = 6.4                        // Motor acceleration limit (u/s²)
+const CAR_DECEL = 9.8                        // Motor braking limit (u/s²)
+const CAR_JERK = 15.0                        // Command slew limit (u/s²) for smooth reversals
+const DROP_SPD = 4.6                         // Winch payout / reel speed (u/s)
+const DROP_ACC = 7.5                         // Winch spin-up accel (u/s²), kept below g to avoid false slack
+const DROP_START_DELAY = 0.03                // Brief startup lag before descent
+const RISE_START_DELAY = 0.04                // Brief startup lag before lift
+const K_CABLE = 1450                         // Cable stiffness — lower static sag and minimal stretch
+const D_CABLE = 84                           // Cable radial damping
+const SWING_DAMP = 3.9                       // Tangential damping — heavy, self-settling swing
+const T_MAX = 170                            // Winch stall force in N
 const GRIP_DEC = 0.0022                      // Swing-shake grip loss factor
 const PAYOUT_EVERY = 10                      // Every Nth play is a full-strength bonus play (counter, not dice)
 const CARRY_STEP = 0.02                      // Voltage step-down rate to the carry level at the top
-const DROP_ZONE = { x: -2.1, z: 2.1 }        // Drop zone center (front-left)
+const DROP_ZONE = { x: -(CAB.w/2 - 1.8), z: (CAB.d/2 - 1.8) }  // Bottom-left corner zone
+const CHUTE = { holeHalfX: 1.44, holeHalfZ: 1.44, shaftDepth: 2.35, binHeight: 0.86 }
 const PRIZE_N = 16                           // Prizes on reset/spawn
 ```
 
@@ -91,6 +96,8 @@ all four prongs at 0.79, and nothing can ever be clamped at full extension.
 world.gravity = new CANNON.Vec3(0, -9.81, 0)
 world.broadphase = new CANNON.SAPBroadphase(world)
 world.allowSleep = true
+world.solver.iterations = 20
+world.solver.tolerance = 0.0005
 ```
 
 Physics step: `world.step(1/120, dt, 8)` — 120 Hz fixed timestep, up to 8 substeps.
@@ -99,11 +106,19 @@ Two contact materials:
 
 ```javascript
 // prize↔prize / prize↔walls
-new CANNON.ContactMaterial(pmat, pmat, { friction: 0.5, restitution: 0.18 })
+new CANNON.ContactMaterial(pmat, pmat, {
+  friction: 0.62, restitution: 0.06,
+  contactEquationStiffness: 1e7, contactEquationRelaxation: 4,
+  frictionEquationStiffness: 5e6, frictionEquationRelaxation: 4
+})
 // claw↔prize (and claw↔fence/floor) — friction is MUTATED AT RUNTIME by grip power.
 // Keep the base MODERATE: the prong cage geometry does the holding. High friction turns
 // a prong wedged against a floor-seated prize into a cam lock stronger than the winch.
-const clawPrizeCM = new CANNON.ContactMaterial(clawPhysMat, pmat, { friction: 1.5, restitution: 0.1 })
+const clawPrizeCM = new CANNON.ContactMaterial(clawPhysMat, pmat, {
+  friction: 1.2, restitution: 0.03,
+  contactEquationStiffness: 1e7, contactEquationRelaxation: 4,
+  frictionEquationStiffness: 5e6, frictionEquationRelaxation: 4
+})
 ```
 
 ---
@@ -116,12 +131,13 @@ The claw hangs from a **tension-only cable**, not a positional spring. Each fram
 2. Computes `stretch = dist − cs.cableLen` (`cs.cableLen` = rope currently paid out by the winch).
 3. If `stretch ≤ 0` the cable is **slack** and exerts no force at all — the claw free-falls or rests on the pile.
 4. If taut, applies tension `T = clamp(K_CABLE·stretch + D_CABLE·v_radial, 0, cs.tCap)` along the cable toward the anchor, plus `SWING_DAMP` against the tangential velocity. `cs.tCap` normally equals `T_MAX`.
+5. `applyLateralStabilizer()` applies phase-dependent lateral spring+damping (drop/grab/lift strongest) to model guide/pulley friction and keep winch motion nearly vertical.
 
 Consequences:
 
 - **True pendulum**: lateral dynamics come from gravity, so the swing period follows √(L/g). Short cable at the rail → quick sways; fully paid out → slow, lazy arcs.
 - **Cables can't push**: the claw can rest on the pile with slack rope, exactly like a real machine.
-- **Winch stall**: `T_MAX = 150 N` means a snagged claw stalls the motor instead of storing explosive spring energy. Do not remove this cap — without it a claw hooked on the fence accumulates thousands of newtons of stretch and launches when it breaks free. But T_MAX must also stay **above peak swing tension** (≈3·m·g ≈ 88 N): if the cap saturates during a hard swing the cable visibly stretches, because the spring cannot supply the centripetal force.
+- **Winch stall**: `T_MAX = 160 N` means a snagged claw stalls the motor instead of storing explosive spring energy. Do not remove this cap — without it a claw hooked on machine structure accumulates huge stretch and launches when it breaks free. But T_MAX must also stay **above peak swing tension** (≈3·m·g ≈ 88 N): if the cap saturates during a hard swing the cable visibly stretches, because the spring cannot supply the centripetal force.
 - **Motor strain escalation**: while the overload relief is active (see RISING), `cs.tCap` grows by 2 N/frame up to 600 N. A claw buried in a compacted pile can jam in an equilibrium that exactly balances `T_MAX` forever — opening the prongs alone does not break granular jams.
 - Static sag when hanging: `m·g/K = 29.4/1200 ≈ 0.025` — visually taut.
 
@@ -156,36 +172,36 @@ The `cs` object drives the game. Key fields: `carrierX/Z`, `carVX/VZ` (carrier i
 
 | State | Winch | Carrier | Description |
 |-------|-------|---------|-------------|
-| `IDLE` | `cableLen = REST_LEN` | Player, with inertia (`CAR_ACC` accel, ×0.90 coast) | Claw docked near rail; grip reset to full |
-| `DROPPING` | Pays out at `dropVel` (ramps by `DROP_ACC` to `DROP_SPD`) | Locked | Claw descends under gravity on the unspooling cable |
-| `GRABBING` | Hold | Locked | Prongs close per-prong (see below); 150-frame timer fallback |
-| `RISING` | Reels in at `riseVel` (ramps to `DROP_SPD`); reel-hold at stretch > 0.2 | Auto-drives to drop zone **only once claw y > 1.2** | Grip decay + prong give + overload relief |
+| `IDLE` | `cableLen = REST_LEN` | Player via motor model (`CAR_JERK`, `CAR_ACCEL`, `CAR_DECEL`) | Claw docked near rail; grip reset to full |
+| `DROPPING` | Startup delay, then pays out at `dropVel` (ramps by `DROP_ACC` to `DROP_SPD`) | Braked to zero | Claw descends under gravity with strong lateral stabilization |
+| `GRABBING` | Hold | Braked to zero | Linked prong close-drive + per-prong contact stall; time fallback |
+| `RISING` | Startup delay, then reels in at `riseVel` (ramps to `DROP_SPD`); reel-hold at stretch > 0.2 | Vertical-first; auto-drive only when a prize is actually held | Grip decay + prong give + overload relief |
 | `DELIVERING` | Hold at `REST_LEN` | Auto-drives to drop zone | Grip decay continues; settle-wait before release |
-| `RELEASING` | Hold | Locked | Prongs open 0.045/frame; prize falls |
+| `RELEASING` | Hold | Braked to zero | Prongs open at fixed speed; prize falls |
 
 Transitions:
 
 ```
 IDLE → DROPPING       Space
 DROPPING → GRABBING   landed (see below) OR cableLen == MAX_LEN for 25 frames
-GRABBING → RISING     all prongs closed-or-stalled for 20 frames OR grabTimer (150) expires
+GRABBING → RISING     all prongs closed-or-stalled after short dwell OR grabTimer (~2.8 s) expires
 RISING → DELIVERING   cable reeled to REST_LEN AND (claw y > RAIL_Y−REST_LEN−0.4 OR riseWait > 150) — if heldPrize
-RISING → IDLE         same condition, no heldPrize
+RISING → RELEASING    same top condition, no heldPrize (open and return at drop position)
 DELIVERING → RELEASING  carrier at DROP_ZONE AND claw settled (swing < 0.25, speed² < 0.04) OR 240-frame timeout
 RELEASING → IDLE      prongs fully open (heldPrize cleared)
 ```
 
 ### Landing Detection (DROPPING → GRABBING)
 
-Because `DROP_ACC < g/60²`, the claw always falls faster than the winch unspools, so the cable **stays taut in mid-air**. Landing = contact + slack:
+Because `DROP_ACC < g` (u/s²), the claw falls faster than the winch unspools in free air, so the cable remains taut unless it is truly supported. Landing = support contact + slack:
 
 ```javascript
-touching = any world.contact involving clawBody
-cs.slackFrames = (touching && cs.cableSlack > 0.25) ? cs.slackFrames + 1 : 0;
+supported = upward contact on the lower basket region of the claw
+cs.slackFrames = (supported && cs.cableSlack > 0.12) ? cs.slackFrames + 1 : 0;
 if (cs.slackFrames >= 3) → GRABBING
 ```
 
-- **Contact is the ground truth**: a hard swing can fake slack mid-air but never while touching nothing. Do NOT gate on the claw stopping — a 2 kg claw plowing through 0.3 kg prizes never stops, digs a crater to the floor, and grabs nothing.
+- **Support contact is the ground truth**: side-brushes against a taller neighbor do not count as landing, so the claw no longer grabs early at the wrong height.
 - The slack requirement gives a little limp-settle into the pile after first touch, so prizes end up inside the prong cage.
 - The `cableLen == MAX_LEN` fallback covers bottoming out on the hard clamp over empty floor (no contact there — the clamp is not a physics body).
 - The `riseWait > 150` grace in RISING exists because a claw hooked on the fence/pile may never reach the top; the cycle must not stall.
@@ -193,10 +209,11 @@ if (cs.slackFrames >= 3) → GRABBING
 ### Grabbing: Per-Prong Closing
 
 ```javascript
+grabDrive -= PRONG_CLOSE_SPD * dt;   // shared ring-drive target for all prongs
 if (solidClamp[i])      { /* hard stall — motor cannot push through a static body */ }
-else if (prizeClamp[i]) { if (depth[i] < 0.04) openT[i] -= 0.003; }  /* depth-limited squeeze */
-else                    { openT[i] -= 0.015; }                       /* free closing */
-// exit: every prong closed-or-stalled for 20 consecutive frames, or 150-frame timer
+else if (prizeClamp[i]) { if (depth[i] < 0.04) openT[i] = max(grabDrive, openT[i] - PRONG_CONTACT_CLOSE_SPD * dt); }
+else                    { openT[i] = max(grabDrive, openT[i] - PRONG_CLOSE_SPD * dt); }
+openT[i] = mix(openT[i], average(openT[]), 0.14);  // linked mechanism feel
 ```
 
 `scanProngContacts()` classifies each prong's contacts by the other body's mass: prize (`mass > 0`) vs static (floor/fence), counting only contacts whose normal points inward or vertically (`dot(n, r_horizontal) < 0.2`). For prize contacts it also measures the deepest overlap along the contact normal (`depth[i]`).
@@ -227,7 +244,7 @@ cs.gripPower  = 1.0;
 cs.playsSinceWin++;                              // real boards run a payout COUNTER, not a dice roll
 cs.strongPlay = cs.playsSinceWin >= PAYOUT_EVERY; // every Nth play is the bonus play
 cs.gripFloor  = cs.strongPlay ? 0.85 : 0.15 + Math.random() * 0.25;
-clawBody.velocity.x/z += (Math.random() − 0.5) * 0.3;   // winch-engage motor kick
+clawBody.velocity.x/z += (Math.random() − 0.5) * 0.10;  // mild winch-engage motor kick
 ```
 
 `cs.playsSinceWin` resets whenever a prize is actually scored (`checkDropZone`) and on R-reset.
@@ -259,7 +276,7 @@ A held prize must stay inside the basket volume. If it leaves it for 20 consecut
 - claw had risen > 1.0 since the grab and held > 40 frames → real slip → `flashSlip()` ("SLIP!")
 - otherwise → silent drop (it was a floor prize that never actually came along)
 
-`IDLE` resets `gripPower = 1` and `clawPrizeCM.friction = 1.5`.
+`IDLE` resets `gripPower = 1` and `clawPrizeCM.friction = 1.2`.
 
 ---
 
@@ -268,7 +285,9 @@ A held prize must stay inside the basket volume. If it leaves it for 20 consecut
 ```javascript
 const s = 0.22 + Math.random() * 0.17;           // every 4th prize a sphere, rest boxes
 const mass = 0.12 + Math.random() * 0.28;        // grip needed to hold = mass / 0.40
-body.linearDamping = 0.22;
+body.linearDamping = 0.28;
+body.angularDamping = 0.34;
+body.sleepSpeedLimit = 0.12;
 ```
 
 Prize objects in `prizes[]`: `{ mesh, body, mass }`.
@@ -276,13 +295,14 @@ Prize objects in `prizes[]`: `{ mesh, body, mass }`.
 ### Drop Zone Scoring
 
 ```javascript
-// fenceH = 0.6 (tall = deep chute), fHalf = 0.81
-// scoring plane fixed near the floor, independent of fence height:
-if (pos.y < FLOOR_Y + 0.53 && |pos.x − ZONE.x| < fHalf && |pos.z − ZONE.z| < fHalf)
+// score only after a prize enters the lower collection bin volume:
+if (pos.y < CHUTE.binFloorY + 0.33
+ && |pos.x − ZONE.x| < CHUTE.binHalfX − 0.05
+ && |pos.z − ZONE.z| < CHUTE.binHalfZ − 0.05)
   → remove prize, score++, flashScore()
 ```
 
-Scoring is physical — a released prize can bounce off the fence bars or other prizes and escape the zone. The tall fence plus the DELIVERING settle-wait (release only once the pendulum calms) keeps escapes to a realistic minority.
+Scoring is physical and depth-gated — a released prize must pass through the floor opening (surrounded by a square wall lip), descend the shaft, and reach the lower bin before it counts.
 
 ---
 
@@ -316,12 +336,13 @@ Grid colors can't be changed after construction — `makeGrid(c1, c2)` recreates
 
 ```javascript
 applyCable();               // 1. cable force + slack measurement BEFORE step
-world.step(1/120, dt, 8);   // 2. physics
-// hard Y clamps             3. rail ceiling / max-extension floor
-tickClaw();                 // 4. state machine (uses world.contacts from the step)
-syncVisuals();              // 5. Three.js sync (claw, tilt, cable, rails)
-// prize mesh sync           6.
-checkDropZone();            // 7. scoring
+applyLateralStabilizer();   // 2. phase-dependent guide resistance
+world.step(1/120, dt, 8);   // 3. physics
+// hard Y clamps             4. rail ceiling / max-extension floor
+tickClaw(dt);               // 5. state machine (uses world.contacts from the step)
+syncVisuals();              // 6. Three.js sync (claw, tilt, cable, rails)
+// prize mesh sync           7.
+checkDropZone();            // 8. scoring in lower bin
 updateHUD(); render();
 ```
 

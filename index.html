@@ -257,11 +257,17 @@
     // at the bottom → auto-grab via the settle fallback.
     const BOTTOM_Y = FLOOR_Y + 1.72;
     const MAX_LEN = RAIL_Y - BOTTOM_Y + 0.6;   // ≈5.48
-    const CLAW_SPD = 0.02, CAR_ACC = 0.0018, DROP_SPD = 0.04;
-    // DROP_ACC must stay below gravity per frame² (g/60² ≈ 0.0027) so the claw
-    // free-falls faster than the winch unspools and the cable never goes slack mid-air —
+    // Gantry motor profile in world-units/second. Response is smoothed in two stages:
+    // input command slew (jerk cap) + motor accel/decel limits.
+    const CLAW_SPD = 2.4, CAR_ACCEL = 6.4, CAR_DECEL = 9.8, CAR_JERK = 15.0;
+    // DROP_ACC must stay below gravity in world-units/sec² so the claw free-falls
+    // faster than the winch unspools and the cable never goes slack mid-air —
     // slack is reserved as the "claw landed on something" signal.
-    const DROP_ACC = 0.002;
+    const DROP_SPD = 4.6, DROP_ACC = 7.5;
+    const RISE_ACC = 10.0;
+    const DROP_START_DELAY = 0.03, RISE_START_DELAY = 0.04;
+    const PRONG_CLOSE_SPD = 4.2, PRONG_CONTACT_CLOSE_SPD = 0.95, PRONG_OPEN_SPD = 6.0;
+    const GRAB_MAX_TIME = 1.2, GRAB_DWELL_TIME = 0.12;
     // Tension-only cable. K=1200 keeps stretch ≈0.025 at full load and under 0.08
     // in the hardest swings, so the cable reads as inextensible — and T_MAX must
     // stay ABOVE peak swing tension (≈3·m·g ≈ 88 N) or the cable visibly stretches
@@ -269,13 +275,24 @@
     // SWING_DAMP = pivot/cable friction: the swing dies within a few periods, which
     // is what makes the claw read as heavy. T_MAX = winch stall force: a snagged
     // claw stalls the motor instead of storing explosive spring energy.
-    const K_CABLE = 1200, D_CABLE = 50, SWING_DAMP = 1.6, T_MAX = 150;
+    const K_CABLE = 1450, D_CABLE = 84, SWING_DAMP = 3.9, T_MAX = 170;
     // Real boards run a payout COUNTER, not a dice roll: roughly every Nth play is
     // a full-strength "bonus" play (factory default 10); the counter resets when a
     // prize is actually won. GRIP_DEC scales the swing-shake grip loss; CARRY_STEP
     // is how fast the voltage steps down to the weak carry level at the top.
     const GRIP_DEC = 0.0022, PAYOUT_EVERY = 10, CARRY_STEP = 0.02;
-    const DROP_ZONE = { x: -2.1, z: 2.1 }, PRIZE_N = 16;
+    const DROP_ZONE = { x: -(CAB.w / 2 - 1.8), z: (CAB.d / 2 - 1.8) }, PRIZE_N = 16;
+    const CHUTE = {
+      holeHalfX: 1.44,
+      holeHalfZ: 1.44,
+      shaftHalfX: 1.55,
+      shaftHalfZ: 1.55,
+      shaftDepth: 2.35,
+      wallT: 0.08,
+      binHalfX: 1.90,
+      binHalfZ: 1.90,
+      binHeight: 0.86
+    };
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(innerWidth, innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -318,14 +335,30 @@
     world.gravity.set(0, -9.81, 0);
     world.broadphase = new CANNON.SAPBroadphase(world);
     world.allowSleep = true;
+    world.solver.iterations = 20;
+    world.solver.tolerance = 0.0005;
     const pmat = new CANNON.Material('s');
     const clawPhysMat = new CANNON.Material('claw');
-    world.addContactMaterial(new CANNON.ContactMaterial(pmat, pmat, { friction: 0.5, restitution: 0.18 }));
+    world.addContactMaterial(new CANNON.ContactMaterial(pmat, pmat, {
+      friction: 0.62,
+      restitution: 0.06,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 4,
+      frictionEquationStiffness: 5e6,
+      frictionEquationRelaxation: 4
+    }));
     // Friction on this pair is mutated at runtime: it scales with grip power while
     // carrying. Keep the base moderate — the prong cage geometry does the holding;
     // high friction turns a prong wedged against a floor-seated prize into a cam lock
     // stronger than the winch.
-    const clawPrizeCM = new CANNON.ContactMaterial(clawPhysMat, pmat, { friction: 1.5, restitution: 0.1 });
+    const clawPrizeCM = new CANNON.ContactMaterial(clawPhysMat, pmat, {
+      friction: 1.2,
+      restitution: 0.03,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 4,
+      frictionEquationStiffness: 5e6,
+      frictionEquationRelaxation: 4
+    });
     world.addContactMaterial(clawPrizeCM);
 
     function addWall(hx, hy, hz, px, py, pz) {
@@ -346,35 +379,99 @@
     }
     makeGrid(0x003355, 0x001122);
 
-    const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(CAB.w, CAB.d),
-      new THREE.MeshStandardMaterial({ color: 0x1a2233, roughness: 0.9, metalness: 0.1 }));
-    floorMesh.rotation.x = -Math.PI / 2; floorMesh.position.y = FLOOR_Y + 0.001;
-    floorMesh.receiveShadow = true; scene.add(floorMesh);
-
-    const dropMark = new THREE.Mesh(new THREE.PlaneGeometry(1.56, 1.56),
-      new THREE.MeshBasicMaterial({ color: 0xffaa00, transparent: true, opacity: 0.28, side: THREE.DoubleSide }));
-    dropMark.rotation.x = -Math.PI / 2; dropMark.position.set(DROP_ZONE.x, FLOOR_Y + 0.01, DROP_ZONE.z);
-    scene.add(dropMark);
-
-    // Tall fence = deep chute: released prizes fall ~4.5 units and deflect off the
-    // bars or each other — short walls let half of them bounce back out.
-    const fenceH = 0.6, fHalf = 0.81;
-    const fenceMat = new THREE.MeshStandardMaterial({ color: 0xffaa00, metalness: 0.5, roughness: 0.4 });
-    [[[fHalf * 2 + 0.1, fenceH, 0.07], [DROP_ZONE.x, FLOOR_Y + fenceH / 2, DROP_ZONE.z - fHalf]],
-    [[fHalf * 2 + 0.1, fenceH, 0.07], [DROP_ZONE.x, FLOOR_Y + fenceH / 2, DROP_ZONE.z + fHalf]],
-    [[0.07, fenceH, fHalf * 2], [DROP_ZONE.x - fHalf, FLOOR_Y + fenceH / 2, DROP_ZONE.z]],
-    [[0.07, fenceH, fHalf * 2], [DROP_ZONE.x + fHalf, FLOOR_Y + fenceH / 2, DROP_ZONE.z]]
-    ].forEach(([sz, pos]) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(...sz), fenceMat);
-      m.position.set(...pos); m.castShadow = m.receiveShadow = true; scene.add(m);
-      const b = new CANNON.Body({ mass: 0, material: pmat });
-      b.addShape(new CANNON.Box(new CANNON.Vec3(sz[0] / 2, sz[1] / 2, sz[2] / 2)));
-      b.position.set(...pos); world.addBody(b);
-    });
-
     const hw = CAB.w / 2, hh = CAB.h / 2, hd = CAB.d / 2;
     const cabY = FLOOR_Y + CAB.h / 2;
-    addWall(hw, 0.1, hd, 0, FLOOR_Y - 0.1, 0); addWall(hw, 0.1, hd, 0, FLOOR_Y + CAB.h + 0.1, 0);
+    const floorPanels = [];
+    function addFloorPanel(sx, sz, px, pz) {
+      if (sx <= 0.02 || sz <= 0.02) return;
+      const panel = new THREE.Mesh(
+        new THREE.BoxGeometry(sx, 0.04, sz),
+        new THREE.MeshStandardMaterial({ color: 0x1a2233, roughness: 0.9, metalness: 0.1 })
+      );
+      panel.position.set(px, FLOOR_Y - 0.02, pz);
+      panel.receiveShadow = true;
+      scene.add(panel);
+      floorPanels.push(panel);
+      addWall(sx / 2, 0.1, sz / 2, px, FLOOR_Y - 0.1, pz);
+    }
+
+    const holeX0 = DROP_ZONE.x - CHUTE.holeHalfX;
+    const holeX1 = DROP_ZONE.x + CHUTE.holeHalfX;
+    const holeZ0 = DROP_ZONE.z - CHUTE.holeHalfZ;
+    const holeZ1 = DROP_ZONE.z + CHUTE.holeHalfZ;
+    addFloorPanel(holeX0 + hw, CAB.d, (holeX0 - hw) / 2, 0);
+    addFloorPanel(hw - holeX1, CAB.d, (holeX1 + hw) / 2, 0);
+    addFloorPanel(holeX1 - holeX0, holeZ0 + hd, DROP_ZONE.x, (holeZ0 - hd) / 2);
+    addFloorPanel(holeX1 - holeX0, hd - holeZ1, DROP_ZONE.x, (holeZ1 + hd) / 2);
+
+    const chuteRimMat = new THREE.MeshStandardMaterial({ color: 0xffb53c, metalness: 0.55, roughness: 0.35 });
+    const rimWallH = 0.24;
+    const rimWallT = 0.08;
+    const squareRimWalls = [
+      [CHUTE.holeHalfX * 2 + rimWallT * 2, rimWallH, rimWallT, DROP_ZONE.x, FLOOR_Y + rimWallH / 2, DROP_ZONE.z - CHUTE.holeHalfZ - rimWallT / 2],
+      [CHUTE.holeHalfX * 2 + rimWallT * 2, rimWallH, rimWallT, DROP_ZONE.x, FLOOR_Y + rimWallH / 2, DROP_ZONE.z + CHUTE.holeHalfZ + rimWallT / 2],
+      [rimWallT, rimWallH, CHUTE.holeHalfZ * 2, DROP_ZONE.x - CHUTE.holeHalfX - rimWallT / 2, FLOOR_Y + rimWallH / 2, DROP_ZONE.z],
+      [rimWallT, rimWallH, CHUTE.holeHalfZ * 2, DROP_ZONE.x + CHUTE.holeHalfX + rimWallT / 2, FLOOR_Y + rimWallH / 2, DROP_ZONE.z]
+    ];
+    squareRimWalls.forEach(([sx, sy, sz, px, py, pz]) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), chuteRimMat);
+      m.position.set(px, py, pz);
+      m.castShadow = m.receiveShadow = true;
+      scene.add(m);
+      const b = new CANNON.Body({ mass: 0, material: pmat });
+      b.addShape(new CANNON.Box(new CANNON.Vec3(sx / 2, sy / 2, sz / 2)));
+      b.position.set(px, py, pz);
+      world.addBody(b);
+    });
+
+    const holeDark = new THREE.Mesh(
+      new THREE.PlaneGeometry(CHUTE.holeHalfX * 2, CHUTE.holeHalfZ * 2),
+      new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
+    );
+    holeDark.rotation.x = -Math.PI / 2;
+    holeDark.position.set(DROP_ZONE.x, FLOOR_Y + 0.01, DROP_ZONE.z);
+    scene.add(holeDark);
+
+    const chuteMat = new THREE.MeshStandardMaterial({ color: 0x6f6b60, roughness: 0.72, metalness: 0.22 });
+    const shaftY = FLOOR_Y - CHUTE.shaftDepth / 2;
+    const shaftWalls = [
+      [CHUTE.shaftHalfX * 2 + CHUTE.wallT * 2, CHUTE.shaftDepth, CHUTE.wallT, DROP_ZONE.x, shaftY, DROP_ZONE.z - CHUTE.shaftHalfZ - CHUTE.wallT / 2],
+      [CHUTE.shaftHalfX * 2 + CHUTE.wallT * 2, CHUTE.shaftDepth, CHUTE.wallT, DROP_ZONE.x, shaftY, DROP_ZONE.z + CHUTE.shaftHalfZ + CHUTE.wallT / 2],
+      [CHUTE.wallT, CHUTE.shaftDepth, CHUTE.shaftHalfZ * 2, DROP_ZONE.x - CHUTE.shaftHalfX - CHUTE.wallT / 2, shaftY, DROP_ZONE.z],
+      [CHUTE.wallT, CHUTE.shaftDepth, CHUTE.shaftHalfZ * 2, DROP_ZONE.x + CHUTE.shaftHalfX + CHUTE.wallT / 2, shaftY, DROP_ZONE.z]
+    ];
+    shaftWalls.forEach(([sx, sy, sz, px, py, pz]) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), chuteMat);
+      m.position.set(px, py, pz);
+      m.castShadow = m.receiveShadow = true;
+      scene.add(m);
+      const b = new CANNON.Body({ mass: 0, material: pmat });
+      b.addShape(new CANNON.Box(new CANNON.Vec3(sx / 2, sy / 2, sz / 2)));
+      b.position.set(px, py, pz);
+      world.addBody(b);
+    });
+
+    const binFloorY = FLOOR_Y - CHUTE.shaftDepth - CHUTE.binHeight;
+    CHUTE.binFloorY = binFloorY;
+    const binWalls = [
+      [CHUTE.binHalfX * 2 + CHUTE.wallT * 2, CHUTE.binHeight, CHUTE.wallT, DROP_ZONE.x, binFloorY + CHUTE.binHeight / 2, DROP_ZONE.z - CHUTE.binHalfZ - CHUTE.wallT / 2],
+      [CHUTE.binHalfX * 2 + CHUTE.wallT * 2, CHUTE.binHeight, CHUTE.wallT, DROP_ZONE.x, binFloorY + CHUTE.binHeight / 2, DROP_ZONE.z + CHUTE.binHalfZ + CHUTE.wallT / 2],
+      [CHUTE.wallT, CHUTE.binHeight, CHUTE.binHalfZ * 2, DROP_ZONE.x - CHUTE.binHalfX - CHUTE.wallT / 2, binFloorY + CHUTE.binHeight / 2, DROP_ZONE.z],
+      [CHUTE.wallT, CHUTE.binHeight, CHUTE.binHalfZ * 2, DROP_ZONE.x + CHUTE.binHalfX + CHUTE.wallT / 2, binFloorY + CHUTE.binHeight / 2, DROP_ZONE.z],
+      [CHUTE.binHalfX * 2, CHUTE.wallT, CHUTE.binHalfZ * 2, DROP_ZONE.x, binFloorY - CHUTE.wallT / 2, DROP_ZONE.z]
+    ];
+    binWalls.forEach(([sx, sy, sz, px, py, pz]) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), chuteMat);
+      m.position.set(px, py, pz);
+      m.castShadow = m.receiveShadow = true;
+      scene.add(m);
+      const b = new CANNON.Body({ mass: 0, material: pmat });
+      b.addShape(new CANNON.Box(new CANNON.Vec3(sx / 2, sy / 2, sz / 2)));
+      b.position.set(px, py, pz);
+      world.addBody(b);
+    });
+
+    addWall(hw, 0.1, hd, 0, FLOOR_Y + CAB.h + 0.1, 0);
     addWall(0.1, hh, hd, -hw - 0.1, cabY, 0); addWall(0.1, hh, hd, hw + 0.1, cabY, 0);
     addWall(hw, hh, 0.1, 0, cabY, -hd - 0.1); addWall(hw, hh, 0.1, 0, cabY, hd + 0.1);
 
@@ -393,8 +490,10 @@
       const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.65, metalness: 0.05 }));
       mesh.castShadow = mesh.receiveShadow = true;
       const mass = 0.12 + Math.random() * 0.28; // 0.12–0.40 kg; grip needed to hold = mass/0.40
-      const body = new CANNON.Body({ mass, material: pmat, linearDamping: 0.22 });
+      const body = new CANNON.Body({ mass, material: pmat, linearDamping: 0.28, angularDamping: 0.34 });
       body.addShape(shape);
+      body.sleepSpeedLimit = 0.12;
+      body.sleepTimeLimit = 0.8;
       // Keep spawn Y well below claw dock height (~3.25) so prizes never fall onto the claw at load
       const spY = overrideY !== undefined ? overrideY : FLOOR_Y + 0.35 + Math.random() * 0.55;
       body.position.set((Math.random() - 0.5) * (CAB.w - 1.4), spY, (Math.random() - 0.5) * (CAB.d - 1.4));
@@ -412,7 +511,9 @@
     clawBody.addShape(new CANNON.Box(new CANNON.Vec3(0.425, 0.225, 0.425)));
     clawBody.addShape(new CANNON.Sphere(0.35), new CANNON.Vec3(0, -0.3, 0));
     clawBody.position.set(0, RAIL_Y, 0);
-    clawBody.fixedRotation = true; clawBody.linearDamping = 0.05;
+    clawBody.fixedRotation = true; clawBody.linearDamping = 0.08;
+    clawBody.sleepSpeedLimit = 0.08;
+    clawBody.sleepTimeLimit = 0.8;
 
     clawBody.updateMassProperties(); world.addBody(clawBody);
 
@@ -488,14 +589,53 @@
     railZ.position.y = RAIL_Y; scene.add(railZ);
 
     const cs = {
-      carrierX: 0, carrierZ: 0, carVX: 0, carVZ: 0,
+      carrierX: 0, carrierZ: 0, carVX: 0, carVZ: 0, carCmdVX: 0, carCmdVZ: 0,
       cableLen: REST_LEN, cableSlack: 0, dropVel: 0, dropSettle: 0, slackFrames: 0, tCap: T_MAX,
       phase: 'IDLE', openT: [1, 1, 1, 1],
       heldPrize: null, gripPower: 1.0, gripFloor: 1.0, strongPlay: false, playsSinceWin: 0,
       score: 0
     };
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const approach = (v, t, d) => (v < t ? Math.min(v + d, t) : Math.max(v - d, t));
     const _sv = new CANNON.Vec3();
+    const _stab = new CANNON.Vec3();
+
+    function updateCarrierMotor(targetVX, targetVZ, dt, accel, decel) {
+      cs.carCmdVX = approach(cs.carCmdVX, targetVX, CAR_JERK * dt);
+      cs.carCmdVZ = approach(cs.carCmdVZ, targetVZ, CAR_JERK * dt);
+      const ax = (Math.sign(cs.carVX) !== Math.sign(cs.carCmdVX) && Math.abs(cs.carVX) > 0.06) ? decel : accel;
+      const az = (Math.sign(cs.carVZ) !== Math.sign(cs.carCmdVZ) && Math.abs(cs.carVZ) > 0.06) ? decel : accel;
+      cs.carVX = approach(cs.carVX, cs.carCmdVX, ax * dt);
+      cs.carVZ = approach(cs.carVZ, cs.carCmdVZ, az * dt);
+      cs.carrierX = clamp(cs.carrierX + cs.carVX * dt, -(hw - 1.5), hw - 1.5);
+      cs.carrierZ = clamp(cs.carrierZ + cs.carVZ * dt, -(hd - 1.5), hd - 1.5);
+    }
+
+    function getStabilizerGains() {
+      if (cs.phase === 'DROPPING') return { k: 48, d: 34, damping: 0.27 };
+      if (cs.phase === 'GRABBING') return { k: 66, d: 42, damping: 0.38 };
+      if (cs.phase === 'RISING') {
+        const early = (cs.riseTime || 0) < 1.0;
+        return early ? { k: 52, d: 32, damping: 0.30 } : { k: 30, d: 18, damping: 0.20 };
+      }
+      if (cs.phase === 'DELIVERING') return { k: 22, d: 14, damping: 0.17 };
+      if (cs.phase === 'RELEASING') return { k: 24, d: 16, damping: 0.24 };
+      return { k: 8, d: 5, damping: 0.11 };
+    }
+
+    // Winch guide resistance: a real cable passing through pulleys and guides resists
+    // fast lateral motion, especially while dropping/grabbing/lifting.
+    function applyLateralStabilizer() {
+      const g = getStabilizerGains();
+      clawBody.linearDamping = g.damping;
+      if (!g.k && !g.d) return;
+      const dx = clawBody.position.x - cs.carrierX;
+      const dz = clawBody.position.z - cs.carrierZ;
+      const fx = -g.k * dx - g.d * clawBody.velocity.x;
+      const fz = -g.k * dz - g.d * clawBody.velocity.z;
+      _stab.set(fx, 0, fz);
+      clawBody.applyForce(_stab, clawBody.position);
+    }
 
     // Cable = unilateral stiff spring along the anchor→claw line. It can pull, never
     // push, so lateral dynamics are a true gravity pendulum whose period follows the
@@ -530,14 +670,14 @@
         sunLight.color.set(0xfff0dd); sunLight.intensity = 4;
         cabinetMat.color.set(0x00aaff); cabinetMat.opacity = 0.12;
         makeGrid(0x003355, 0x001122);
-        floorMesh.material.color.set(0x1a2233);
+        floorPanels.forEach(p => p.material.color.set(0x1a2233));
       } else {
         scene.background.set(0xf5f0e8); scene.fog.color.set(0xf5f0e8);
         ambientLight.color.set(0x9aabb8); ambientLight.intensity = 2.5;
         sunLight.color.set(0xffffff); sunLight.intensity = 3;
         cabinetMat.color.set(0x3355aa); cabinetMat.opacity = 0.25;
         makeGrid(0x99aacc, 0xbbccdd);
-        floorMesh.material.color.set(0xd4ccc0);
+        floorPanels.forEach(p => p.material.color.set(0xd4ccc0));
       }
     }
     applyTheme(true);
@@ -546,13 +686,16 @@
     addEventListener('keydown', e => {
       keys[e.code] = true;
       if (e.code === 'Space' && cs.phase === 'IDLE') {
-        cs.phase = 'DROPPING'; cs.dropVel = 0; cs.dropSettle = 0; cs.slackFrames = 0; cs.carVX = 0; cs.carVZ = 0;
+        cs.phase = 'DROPPING';
+        cs.dropVel = 0; cs.dropSettle = 0; cs.dropDelay = DROP_START_DELAY; cs.slackFrames = 0;
+        cs.carCmdVX = 0; cs.carCmdVZ = 0;
         e.preventDefault();
       }
       if (e.code === 'KeyR') {
         spawnPrizes(); cs.score = 0; cs.playsSinceWin = 0; cs.phase = 'IDLE'; cs.carrierX = 0; cs.carrierZ = 0;
-        cs.carVX = 0; cs.carVZ = 0; cs.cableLen = REST_LEN; cs.heldPrize = null;
-        cs.gripPower = 1.0; cs.grabTimer = undefined; clawPrizeCM.friction = 1.5;
+        cs.carVX = 0; cs.carVZ = 0; cs.carCmdVX = 0; cs.carCmdVZ = 0; cs.cableLen = REST_LEN; cs.heldPrize = null;
+        cs.gripPower = 1.0; cs.grabTimer = undefined; clawPrizeCM.friction = 1.2;
+        cs.openT = [1, 1, 1, 1];
         clawBody.position.set(0, RAIL_Y - REST_LEN, 0); clawBody.velocity.setZero();
       }
       if (e.code === 'KeyP') addPrize();
@@ -623,6 +766,28 @@
       return best;
     }
 
+    // True landing support: contact must push upward on the claw from below,
+    // near the lower basket region. Side-brushes against taller neighbors must
+    // NOT trigger landing/grab.
+    function hasSupportContact() {
+      for (let i = 0; i < world.contacts.length; i++) {
+        const c = world.contacts[i];
+        let r = null, ny = 0;
+        if (c.bi === clawBody) {
+          r = c.ri;
+          ny = -c.ni.y;
+        } else if (c.bj === clawBody) {
+          r = c.rj;
+          ny = c.ni.y;
+        } else continue;
+
+        if (ny < 0.45) continue;
+        const radial = Math.hypot(r.x, r.z);
+        if (r.y < -0.45 && radial < 0.72) return true;
+      }
+      return false;
+    }
+
     // Called once when the winch engages after the clamp. Real machines run full
     // clamp voltage while the claw is down (grab + lift); the CARRY voltage at the
     // top is strong only on bonus plays, decided by the payout counter — roughly
@@ -630,14 +795,14 @@
     function beginTransport() {
       cs.heldPrize = detectHeldPrize();
       cs.heldFrames = 0; cs.lostFrames = 0; cs.grabY = clawBody.position.y;
-      cs.riseVel = 0; cs.riseFrames = 0; cs.wedgeFrames = 0; cs.tCap = T_MAX;
+      cs.riseVel = 0; cs.riseFrames = 0; cs.riseTime = 0; cs.riseDelay = RISE_START_DELAY; cs.wedgeTime = 0; cs.tCap = T_MAX;
       cs.gripPower = 1.0;
       cs.playsSinceWin = (cs.playsSinceWin || 0) + 1;
       cs.strongPlay = cs.playsSinceWin >= PAYOUT_EVERY;
       cs.gripFloor = cs.strongPlay ? 0.85 : 0.15 + Math.random() * 0.25;
-      // motor kick jolts the gantry when the winch engages
-      clawBody.velocity.x += (Math.random() - 0.5) * 0.3;
-      clawBody.velocity.z += (Math.random() - 0.5) * 0.3;
+      // Real winches engage with a mild startup impulse, not a violent snap.
+      clawBody.velocity.x += (Math.random() - 0.5) * 0.10;
+      clawBody.velocity.z += (Math.random() - 0.5) * 0.10;
     }
 
     // Two-voltage grip profile (matches real operator boards): STRONG voltage while
@@ -678,48 +843,58 @@
 
     function driveCarrierToDropZone() {
       const dx = DROP_ZONE.x - cs.carrierX, dz = DROP_ZONE.z - cs.carrierZ, dist = Math.hypot(dx, dz);
-      if (dist > 0.06) { cs.carrierX += (dx / dist) * CLAW_SPD * 2.5; cs.carrierZ += (dz / dist) * CLAW_SPD * 2.5; }
+      if (dist > 0.05) {
+        const v = Math.min(CLAW_SPD * 1.55, dist * 2.1);
+        updateCarrierMotor((dx / dist) * v, (dz / dist) * v, cs.dt, CAR_ACCEL * 1.10, CAR_DECEL * 1.25);
+      } else {
+        updateCarrierMotor(0, 0, cs.dt, CAR_ACCEL * 1.20, CAR_DECEL * 1.30);
+      }
       return dist;
     }
 
-    function tickClaw() {
+    function tickClaw(dt) {
+      cs.dt = dt;
       switch (cs.phase) {
         case 'IDLE': {
-          const ax = (keys['ArrowLeft'] || keys['KeyA'] ? -CAR_ACC : 0) + (keys['ArrowRight'] || keys['KeyD'] ? CAR_ACC : 0);
-          const az = (keys['ArrowUp'] || keys['KeyW'] ? -CAR_ACC : 0) + (keys['ArrowDown'] || keys['KeyS'] ? CAR_ACC : 0);
-          cs.carVX = ax ? clamp(cs.carVX + ax, -CLAW_SPD, CLAW_SPD) : cs.carVX * 0.90;
-          cs.carVZ = az ? clamp(cs.carVZ + az, -CLAW_SPD, CLAW_SPD) : cs.carVZ * 0.90;
-          cs.carrierX = clamp(cs.carrierX + cs.carVX, -(hw - 1.5), hw - 1.5);
-          cs.carrierZ = clamp(cs.carrierZ + cs.carVZ, -(hd - 1.5), hd - 1.5);
+          const tx = (keys['ArrowLeft'] || keys['KeyA'] ? -CLAW_SPD : 0) + (keys['ArrowRight'] || keys['KeyD'] ? CLAW_SPD : 0);
+          const tz = (keys['ArrowUp'] || keys['KeyW'] ? -CLAW_SPD : 0) + (keys['ArrowDown'] || keys['KeyS'] ? CLAW_SPD : 0);
+          updateCarrierMotor(tx, tz, dt, CAR_ACCEL, CAR_DECEL);
           cs.cableLen = REST_LEN; cs.openT = [1, 1, 1, 1];
-          cs.gripPower = 1.0; clawPrizeCM.friction = 1.5; cs.tCap = T_MAX;
+          cs.gripPower = 1.0; clawPrizeCM.friction = 1.2; cs.tCap = T_MAX;
           break;
         }
         case 'DROPPING':
-          cs.dropVel = Math.min(cs.dropVel + DROP_ACC, DROP_SPD);
-          cs.cableLen = Math.min(cs.cableLen + cs.dropVel, MAX_LEN);
+          updateCarrierMotor(0, 0, dt, CAR_ACCEL * 1.5, CAR_DECEL * 1.8);
+          cs.dropDelay = Math.max(0, (cs.dropDelay || 0) - dt);
+          if (cs.dropDelay <= 0) {
+            cs.dropVel = Math.min(cs.dropVel + DROP_ACC * dt, DROP_SPD);
+            cs.cableLen = Math.min(cs.cableLen + cs.dropVel * dt, MAX_LEN);
+          }
           // Landed = touching something AND the cable has gone slack (the pile is
           // carrying part of the claw's weight). Contact is the ground truth: a hard
           // swing can fake slack mid-air but never while touching nothing, and a heavy
           // claw plowing through light prizes must stop at first real resistance —
           // waiting for a full stop digs a crater to the floor and grabs nothing.
           {
-            let touching = false;
-            for (let i = 0; i < world.contacts.length; i++) {
-              const c = world.contacts[i];
-              if (c.bi === clawBody || c.bj === clawBody) { touching = true; break; }
-            }
-            cs.slackFrames = (touching && cs.cableSlack > 0.25) ? cs.slackFrames + 1 : 0;
+            const supported = hasSupportContact();
+            cs.slackFrames = (supported && cs.cableSlack > 0.12) ? cs.slackFrames + 1 : 0;
           }
           if (cs.slackFrames >= 3) cs.phase = 'GRABBING';
           else if (cs.cableLen >= MAX_LEN && ++cs.dropSettle > 25) cs.phase = 'GRABBING';
           break;
         case 'GRABBING': {
-          if (cs.grabTimer === undefined) { cs.grabTimer = 150; cs.grabDwell = 0; }
-          cs.grabTimer--;
+          updateCarrierMotor(0, 0, dt, CAR_ACCEL * 1.6, CAR_DECEL * 2.0);
+          if (cs.grabTimer === undefined) {
+            cs.grabTimer = GRAB_MAX_TIME;
+            cs.grabDwell = 0;
+            cs.grabDrive = 1;
+          }
+          cs.grabTimer -= dt;
+          cs.grabDrive = Math.max(0, cs.grabDrive - PRONG_CLOSE_SPD * dt);
           const { prizeClamp, solidClamp, depth } = scanProngContacts();
           let settled = true;
           for (let i = 0; i < 4; i++) {
+            const target = cs.grabDrive;
             if (solidClamp[i]) {
               // hard stall on fence/floor — the motor cannot push through a static body
             } else if (prizeClamp[i]) {
@@ -727,15 +902,26 @@
               // prong respects the prize surface. A movable prize gets scooped inward
               // (it yields, overlap stays small, the prong keeps traveling); a prize
               // that cannot move stalls the prong at a firm, invisible ~0.04 press.
-              if (depth[i] < 0.04) { cs.openT[i] = Math.max(0, cs.openT[i] - 0.003); settled = false; }
-            } else if (cs.openT[i] > 0) {
-              cs.openT[i] = Math.max(0, cs.openT[i] - 0.015);
-              settled = false;
+              if (depth[i] < 0.04) {
+                const next = Math.max(target, cs.openT[i] - PRONG_CONTACT_CLOSE_SPD * dt);
+                if (next < cs.openT[i] - 1e-4) settled = false;
+                cs.openT[i] = next;
+              }
+            } else {
+              const next = Math.max(target, cs.openT[i] - PRONG_CLOSE_SPD * dt);
+              if (next < cs.openT[i] - 1e-4) settled = false;
+              cs.openT[i] = next;
             }
           }
+          // Mechanical ring coupling keeps fingers synchronized while still allowing
+          // local stalls from contact.
+          const avg = (cs.openT[0] + cs.openT[1] + cs.openT[2] + cs.openT[3]) * 0.25;
+          for (let i = 0; i < 4; i++) {
+            if (!solidClamp[i]) cs.openT[i] = Math.max(cs.grabDrive, cs.openT[i] * 0.86 + avg * 0.14);
+          }
           // once every prong is fully closed or stalled, a short squeeze dwell, then lift
-          if (settled) cs.grabDwell++;
-          if (cs.grabTimer <= 0 || cs.grabDwell > 20) {
+          if (settled) cs.grabDwell += dt;
+          if (cs.grabTimer <= 0 || cs.grabDwell > GRAB_DWELL_TIME) {
             cs.grabTimer = undefined;
             beginTransport();
             cs.phase = 'RISING';
@@ -743,14 +929,16 @@
           break;
         }
         case 'RISING': {
+          cs.riseTime = (cs.riseTime || 0) + dt;
+          cs.riseDelay = Math.max(0, (cs.riseDelay || 0) - dt);
           // winch spin-up: taking up the settle slack gently keeps the initial
           // snap-taut jerk from shaking a freshly gripped prize loose
-          cs.riseVel = Math.min(cs.riseVel + 0.0008, DROP_SPD);
+          if (cs.riseDelay <= 0) cs.riseVel = Math.min(cs.riseVel + RISE_ACC * dt, DROP_SPD);
           // Winch under load: don't reel faster than the claw follows — letting
           // stretch build slingshots the claw into the rail at the top. Normal rise
           // stretch is ≈0.03 at K=1200, so 0.2 means the claw is being held back.
           // (Escalated motor strain overrides the hold so the pull can keep growing.)
-          if (-cs.cableSlack < 0.2 || cs.tCap > T_MAX) cs.cableLen = Math.max(cs.cableLen - cs.riseVel, REST_LEN);
+          if (-cs.cableSlack < 0.2 || cs.tCap > T_MAX) cs.cableLen = Math.max(cs.cableLen - cs.riseVel * dt, REST_LEN);
           // Overload relief: winch at full stretch while the claw isn't moving means a
           // prong is truly wedged (cam-locked on a floor-seated prize or the fence).
           // Real claw fingers are spring-loaded and yield under overload — relax the
@@ -759,11 +947,11 @@
           // it needs a full second at maximum stretch.
           {
             const v = clawBody.velocity, sp2 = v.x * v.x + v.y * v.y + v.z * v.z;
-            cs.wedgeFrames = (-cs.cableSlack > 0.18 && sp2 < 0.01) ? (cs.wedgeFrames || 0) + 1 : 0;
+            cs.wedgeTime = (-cs.cableSlack > 0.18 && sp2 < 0.01) ? (cs.wedgeTime || 0) + dt : 0;
             cs.riseFrames = (cs.riseFrames || 0) + 1;
             // riseFrames backstop: a swinging-but-stuck claw never satisfies the
             // stillness test, and reel-hold means RISING cannot time out on its own
-            if (cs.wedgeFrames > 60 || cs.riseFrames > 300) {
+            if (cs.wedgeTime > 1.0 || cs.riseTime > 5.0) {
               for (let i = 0; i < 4; i++) cs.openT[i] = Math.min(1, cs.openT[i] + 0.004);
               // motor strain: escalate pull until the jam breaks — open prongs alone
               // cannot free a claw buried in a compacted pile that balances T_MAX
@@ -774,14 +962,17 @@
           }
           // Rise first, travel second: moving the gantry while the claw is still deep
           // in the pit drags the prongs across the pile and hooks them on the fence.
-          if (clawBody.position.y > 1.2) driveCarrierToDropZone();
+          const swing = Math.hypot(clawBody.position.x - cs.carrierX, clawBody.position.z - cs.carrierZ);
+          if (cs.heldPrize && clawBody.position.y > 1.8 && ((cs.riseTime || 0) > 1.0 || swing < 0.18)) driveCarrierToDropZone();
+          else updateCarrierMotor(0, 0, dt, CAR_ACCEL * 1.8, CAR_DECEL * 2.0);
           updateGripTransport();
           if (cs.cableLen <= REST_LEN) {
             // grace timer: a snagged claw (hooked on fence/pile) must not stall the cycle
             cs.riseWait = (cs.riseWait || 0) + 1;
             if (clawBody.position.y > RAIL_Y - REST_LEN - 0.4 || cs.riseWait > 150) {
               cs.riseWait = 0;
-              cs.phase = cs.heldPrize ? 'DELIVERING' : 'IDLE';
+              // Failed grab: open at the drop position and return control without transport.
+              cs.phase = cs.heldPrize ? 'DELIVERING' : 'RELEASING';
             }
           }
           break;
@@ -803,9 +994,10 @@
           break;
         }
         case 'RELEASING': {
+          updateCarrierMotor(0, 0, dt, CAR_ACCEL * 1.6, CAR_DECEL * 1.8);
           let allOpen = true;
           for (let i = 0; i < 4; i++) {
-            cs.openT[i] = Math.min(1, cs.openT[i] + 0.045);
+            cs.openT[i] = Math.min(1, cs.openT[i] + PRONG_OPEN_SPD * dt);
             if (cs.openT[i] < 1) allOpen = false;
           }
           if (allOpen) { cs.heldPrize = null; cs.phase = 'IDLE'; }
@@ -820,8 +1012,8 @@
       for (let i = prizes.length - 1; i >= 0; i--) {
         const p = prizes[i];
         const pos = p.body.position;
-        // scoring plane is fixed near the floor (independent of fence height)
-        if (pos.y < FLOOR_Y + 0.53 && Math.abs(pos.x - DROP_ZONE.x) < fHalf && Math.abs(pos.z - DROP_ZONE.z) < fHalf) {
+        // Score only after a prize enters the lower collection bin.
+        if (pos.y < CHUTE.binFloorY + 0.33 && Math.abs(pos.x - DROP_ZONE.x) < CHUTE.binHalfX - 0.05 && Math.abs(pos.z - DROP_ZONE.z) < CHUTE.binHalfZ - 0.05) {
           scene.remove(p.mesh); world.removeBody(p.body); prizes.splice(i, 1);
           cs.score++; cs.playsSinceWin = 0; flashScore();
         }
@@ -874,14 +1066,16 @@
     function animate() {
       requestAnimationFrame(animate);
       const dt = Math.min(clock.getDelta(), 0.05);
+      updateCamera();
       applyCable();
+      applyLateralStabilizer();
 
       world.step(1 / 120, dt, 8);
       // Hard clamp: claw cannot exceed RAIL_Y (cable can't push it higher than attachment point)
       if (clawBody.position.y > RAIL_Y) { clawBody.position.y = RAIL_Y; if (clawBody.velocity.y > 0) clawBody.velocity.y = 0; }
       // Maximum extension: closed prong tips stop just above the floor (see BOTTOM_Y)
       if (clawBody.position.y < BOTTOM_Y) { clawBody.position.y = BOTTOM_Y; if (clawBody.velocity.y < 0) clawBody.velocity.y = 0; }
-      tickClaw();
+      tickClaw(dt);
       syncVisuals();
       prizes.forEach(p => {
         p.mesh.position.copy(p.body.position);

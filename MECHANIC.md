@@ -6,7 +6,7 @@ A plain-language description of how the game behaves and what the player experie
 
 ## The Cabinet
 
-The player looks into a glass-fronted arcade claw machine cabinet. Inside are prizes piled on the floor, a golden drop zone fenced off in the front-left corner, and a claw hanging from a pair of overhead rails. The cabinet has solid invisible walls on all six sides — prizes and the claw bounce off them but cannot escape.
+The player looks into a glass-fronted arcade claw machine cabinet. Inside are prizes piled on the floor, a gold-rimmed drop opening in the front-left corner, and a claw hanging from a pair of overhead rails. The cabinet has solid invisible walls on all six sides, plus a physical chute shaft and lower collection bin under the floor opening.
 
 ---
 
@@ -14,9 +14,11 @@ The player looks into a glass-fronted arcade claw machine cabinet. Inside are pr
 
 The claw hangs from a carrier that slides along the overhead rails. It is made of a metal housing and four curved prongs that open and close. A cable connects the housing to a winch on the carrier above.
 
-The cable behaves like real rope: the winch can pay it out or reel it in, it can pull the claw but never push it, and it does not stretch — even in the hardest swing it stays visibly taut at constant length. The claw is a heavy true pendulum on that rope — when the carrier moves, the claw lags behind and sways, and the character of the swing changes with rope length: docked near the rail it sways quickly, lowered deep into the cabinet it swings in slow, lazy arcs. The swing dies down within a few periods, the way a weighty claw on a real cable settles. The housing visibly tilts so it always hangs along the cable.
+The cable behaves like real rope: the winch can pay it out or reel it in, it can pull the claw but never push it, and it does not stretch in normal play. The claw is a heavy true pendulum on that rope — when the carrier moves, the claw lags behind and sways, and the character of the swing changes with rope length: docked near the rail it sways quickly, lowered deep into the cabinet it swings in slow, lazy arcs. The swing dies down naturally because the system models pulley/cable drag and guide resistance while dropping, grabbing, and lifting. The housing visibly tilts so it always hangs along the cable.
 
-The carrier itself has inertia — it takes a moment to get up to speed and coasts briefly after the key is released, which sets the claw swinging just like nudging a real gantry.
+The carrier uses a motor profile with command smoothing, acceleration limits, and stronger braking than acceleration. It now moves at a brisk arcade pace, but still avoids instant reversals so the claw keeps a believable heavy lag instead of snapping around.
+
+While moving quickly, the claw now damps out shake more aggressively, so it tracks the gantry with a heavy crane-like lag instead of vibrating side to side.
 
 In its resting state the claw is docked near the top of the cabinet.
 
@@ -24,7 +26,7 @@ In its resting state the claw is docked near the top of the cabinet.
 
 ## The Drop Zone
 
-A gold-rimmed rectangular area in the front-left corner of the cabinet floor. Prizes that land inside and settle are scored and disappear. The fence walls are short — prizes can be dropped over them but cannot easily roll back out once inside.
+A square-walled opening in the bottom-left corner of the floor. The opening is doubled in size, with a vertical shaft and deeper collection bin underneath. Prizes are only scored after they physically fall through the hole, travel down the shaft, and enter the lower bin volume.
 
 ---
 
@@ -46,19 +48,23 @@ The player can also drag the camera to orbit around the cabinet and get a better
 
 ### 2. Dropping
 
-Pressing Space locks the carrier in place and starts the winch. The motor spins up and the claw descends on the unspooling cable — still swinging if it was swinging before, descending in arcs.
+Pressing Space brakes the carrier to a stop and starts the winch with only a short startup delay. The claw descends quickly on the unspooling cable, while guide resistance suppresses lateral drift so it stays mostly vertical.
+
+Landing is detected only when the claw is actually supported from below, so brushing a taller nearby prize from the side will no longer trigger an early grab at the wrong height.
 
 The drop does not go to a fixed depth. The claw stops where it actually lands: on the prize pile, on a tall stack, or near the floor if the spot is empty. After first touch the winch pays out a little extra rope, so the claw goes limp and settles into the pile — nosing between prizes the way a real claw does.
 
 ### 3. Grabbing
 
-The prongs close around whatever is beneath the claw. Each prong is independent: a free prong sweeps shut quickly and fully — small prizes can be wrapped completely. A prong pressing against a prize squeezes exactly to the surface and no further — it shoves lighter neighbors aside as it curls, and seats firmly against anything that won't budge without ever sinking into it; only the fence or other fixed metal stops a prong dead. Prizes get nudged, scooped, or squeezed physically; nothing is scripted. As soon as every prong has either closed fully or seated against something, the claw gives a short squeeze and lifts — it does not dawdle on the floor.
+The prongs close around whatever is beneath the claw. They are mechanically linked by a shared close-drive, so they move in sync like a real four-finger linkage, but each finger can still stall locally on contact. A free prong sweeps shut quickly and fully. A prong pressing against a prize squeezes exactly to the surface and no further, shoving lighter neighbors aside as it curls. Prizes get nudged, scooped, or squeezed physically; nothing is scripted. As soon as every prong has either closed fully or seated against something, the claw gives a short squeeze and lifts.
 
 ### 4. Rising and Transport
 
-The winch reels the claw back up. If the claw settled with slack rope there is a visible jerk as the rope snaps taut and the motor kicks — enough of a jolt to shake a badly balanced prize loose immediately.
+The winch reels the claw back up quickly after a short startup delay. If the claw settled with slack rope there is still a visible tautening jerk, but the motor kick remains mild rather than violent.
 
-The claw rises first, and only once it is clear of the pile does the carrier start sliding toward the drop zone — the player does not steer during this phase.
+The claw rises first, stabilizes, and only then starts horizontal transport toward the drop zone — the player does not steer during this phase.
+
+If the grab catches nothing, the claw does not travel to the drop zone. It reopens at the same drop position and returns control to the player.
 
 **Grip is not guaranteed — this is the heart of the game.** Like a real machine, the claw runs two clamp strengths: full strength while it is down and lifting, then a weaker "carry" strength once it reaches the top and starts traveling to the chute:
 
@@ -74,19 +80,19 @@ If the claw snags during the rise — a prong hooked on the fence or wedged unde
 
 ### 5. Delivering
 
-Once up, the carrier fine-aligns itself over the drop zone center, then pauses until the claw stops swinging — releasing mid-swing would throw the prize sideways. Grip keeps fading the whole time — watching the prize wobble over the chute and slip at the very last moment is a genuine possibility.
+Once up, the carrier fine-aligns itself over the drop zone center, then pauses until the claw stops swinging — releasing mid-swing would throw the prize sideways. Grip keeps fading the whole time, so a late slip over the chute is still possible.
 
 ### 6. Releasing
 
-The prongs open. The prize drops from the top of the cabinet into the deep-walled drop zone. The fall is fully physical — a prize can still clip a fence bar or land on another prize and deflect out, in which case it stays in the cabinet and can be grabbed again, but the tall chute walls catch most of them.
+The prongs open. The prize falls through the floor opening, down the vertical shaft, and into the lower bin. The fall is fully physical, and the shaft depth prevents bounce-back.
 
-If it lands and stays inside the fence, the score increases by one, the prize disappears, and a gold "+1" flashes on screen. The claw then returns control to the player.
+When the prize reaches the lower bin volume, the score increases by one, the prize disappears, and a gold "+1" flashes on screen. The claw then returns control to the player.
 
 ---
 
 ## Scoring
 
-Each prize that physically settles inside the drop zone scores one point. The prize must come to rest inside the fenced area — it is not enough to land inside if it bounces or rolls out.
+Each prize that physically reaches the lower collection bin scores one point. Merely touching the top opening is not enough.
 
 Score is shown in the top-right HUD. There is no time limit or maximum score.
 
@@ -127,7 +133,7 @@ The STATE label changes color for each phase so the player can glance at it quic
 - The claw runs two clamp strengths like a real machine: strong for the grab and lift, weak for the carry — so prizes drop mid-travel, not mid-lift. Roughly every tenth play is a secret full-power bonus play, and winning resets the counter, mirroring a real operator board's payout setting.
 - A slipping prize doesn't vanish or teleport: it slides down through the relaxing prongs under gravity and inherits the claw's motion.
 - The winch has limited strength — a snagged claw stalls the motor, the fingers yield under overload, and the motor strains harder until it comes free.
-- The claw waits for its swing to settle before releasing, and the chute has deep walls — but an awkward landing can still bounce a prize back out.
+- The claw waits for its swing to settle before releasing, and scoring is depth-gated to the lower bin so top-side bounces do not count.
 
 ---
 
@@ -135,8 +141,8 @@ The STATE label changes color for each phase so the player can glance at it quic
 
 - **Empty claw on rise**: if the grab caught nothing, the claw rises and returns to IDLE without traveling through the delivery/release ceremony.
 - **Slip before reaching the top**: the prize is lost mid-air and falls back freely. The claw continues its cycle and returns to IDLE.
-- **Prize bouncing out of drop zone**: a released prize that escapes the fence is not scored. It remains in the cabinet and can be grabbed again.
+- **Prize misses the opening**: a released prize that does not enter the floor hole is not scored. It remains in the cabinet and can be grabbed again.
 - **Prizes stacked high**: the claw lands on top of a pile and grabs from wherever it settles. Buried prizes are harder to reach.
-- **Claw snagged on the fence or pile**: the winch stalls, waits, and the cycle continues; opening the prongs frees the claw.
+- **Claw snagged on cabinet structure or pile**: the winch stalls, waits, and the cycle continues; opening the prongs frees the claw.
 - **Adding prizes mid-game**: pressing P drops a new prize from the top during any phase without interrupting the current cycle.
 - **Reset during a grab**: pressing R immediately clears everything, re-docks the claw at the rail, and starts fresh.
