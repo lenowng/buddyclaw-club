@@ -281,6 +281,12 @@
     // prize is actually won. GRIP_DEC scales the swing-shake grip loss; CARRY_STEP
     // is how fast the voltage steps down to the weak carry level at the top.
     const GRIP_DEC = 0.0022, PAYOUT_EVERY = 10, CARRY_STEP = 0.02;
+    // Reach envelope: keep carrier close enough to side walls to pick wall-adjacent prizes
+    // without clipping the housing into cabinet statics.
+    const CARRIER_EDGE_MARGIN = 1.20;
+    const CARRIER_LIMIT_EPS = 1e-4;
+    const CARRIER_SOFT_EDGE_BAND = 0.40;
+    const PRIZE_SPAWN_MARGIN = 1.00;
     const DROP_ZONE = { x: -(CAB.w / 2 - 1.8), z: (CAB.d / 2 - 1.8) }, PRIZE_N = 16;
     const CHUTE = {
       holeHalfX: 1.44,
@@ -405,7 +411,7 @@
     addFloorPanel(holeX1 - holeX0, hd - holeZ1, DROP_ZONE.x, (holeZ1 + hd) / 2);
 
     const chuteRimMat = new THREE.MeshStandardMaterial({ color: 0xffb53c, metalness: 0.55, roughness: 0.35 });
-    const rimWallH = 0.24;
+    const rimWallH = 1.44;
     const rimWallT = 0.08;
     const squareRimWalls = [
       [CHUTE.holeHalfX * 2 + rimWallT * 2, rimWallH, rimWallT, DROP_ZONE.x, FLOOR_Y + rimWallH / 2, DROP_ZONE.z - CHUTE.holeHalfZ - rimWallT / 2],
@@ -478,30 +484,164 @@
     const COLORS = [0xff3355, 0xff8800, 0xffdd00, 0x44ff77, 0x00ccff, 0x8866ff, 0xff44cc, 0x00ffcc];
     const prizes = [];
 
-    function createPrize(overrideY) {
-      const idx = prizes.length, isSph = idx % 4 === 0, color = COLORS[idx % COLORS.length];
-      const s = 0.22 + Math.random() * 0.17;
-      let geo, shape;
-      if (isSph) { geo = new THREE.SphereGeometry(s, 10, 8); shape = new CANNON.Sphere(s); }
-      else {
-        const sx = s, sy = s * (0.7 + Math.random() * 0.7), sz = s;
-        geo = new THREE.BoxGeometry(sx * 2, sy * 2, sz * 2); shape = new CANNON.Box(new CANNON.Vec3(sx, sy, sz));
+    const PRIZE_STYLES = [
+      'square-a', 'square-b', 'square-c', 'square-d', 'square-e',
+      'rect-a', 'rect-b', 'rect-c', 'rect-d', 'rect-e',
+      'circle-a', 'circle-b', 'circle-c', 'circle-d', 'circle-e'
+    ];
+    let prizeStyleBag = [];
+    function nextPrizeStyle() {
+      if (prizeStyleBag.length === 0) {
+        prizeStyleBag = PRIZE_STYLES.slice();
+        for (let i = prizeStyleBag.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = prizeStyleBag[i];
+          prizeStyleBag[i] = prizeStyleBag[j];
+          prizeStyleBag[j] = tmp;
+        }
       }
-      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.65, metalness: 0.05 }));
-      mesh.castShadow = mesh.receiveShadow = true;
-      const mass = 0.12 + Math.random() * 0.28; // 0.12–0.40 kg; grip needed to hold = mass/0.40
+      return prizeStyleBag.pop();
+    }
+
+    function addPrizeShape(body, shape, x, y, z, qx, qy, qz, qw) {
+      const offset = new CANNON.Vec3(x, y, z);
+      const orientation = new CANNON.Quaternion(qx || 0, qy || 0, qz || 0, qw === undefined ? 1 : qw);
+      body.addShape(shape, offset, orientation);
+    }
+
+    function makePlushPrize(style, s, color, mass) {
+      const group = new THREE.Group();
+      const mainMat = new THREE.MeshStandardMaterial({ color, roughness: 0.9, metalness: 0.02 });
+      const ballMat = new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0.02 });
       const body = new CANNON.Body({ mass, material: pmat, linearDamping: 0.28, angularDamping: 0.34 });
-      body.addShape(shape);
+      const rand = (min, max) => min + Math.random() * (max - min);
+      const [shapeKind, shapeVariant] = style.split('-');
+      const variantIndex = Math.max(0, 'abcde'.indexOf(shapeVariant || 'a'));
+
+      const addMesh = (geometry, material, x, y, z, rx, ry, rz, sx, sy, sz) => {
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(x, y, z);
+        if (rx || ry || rz) mesh.rotation.set(rx || 0, ry || 0, rz || 0);
+        if (sx || sy || sz) mesh.scale.set(sx || 1, sy || 1, sz || 1);
+        mesh.castShadow = mesh.receiveShadow = true;
+        group.add(mesh);
+        return mesh;
+      };
+
+      const bodySize = {
+        square: [
+          s * rand(0.88 + variantIndex * 0.02, 1.02 + variantIndex * 0.05),
+          s * rand(0.88 + variantIndex * 0.02, 1.02 + variantIndex * 0.05),
+          s * rand(0.88 + variantIndex * 0.02, 1.02 + variantIndex * 0.05)
+        ],
+        rect: [
+          s * rand(1.18 + variantIndex * 0.05, 1.52 + variantIndex * 0.08),
+          s * rand(0.68 + variantIndex * 0.02, 1.02 + variantIndex * 0.03),
+          s * rand(0.58 + variantIndex * 0.03, 0.94 + variantIndex * 0.02)
+        ],
+        circle: [
+          s * rand(0.56 + variantIndex * 0.02, 0.74 + variantIndex * 0.03),
+          s * rand(0.56 + variantIndex * 0.02, 0.74 + variantIndex * 0.03),
+          s * rand(0.56 + variantIndex * 0.02, 0.74 + variantIndex * 0.03)
+        ]
+      }[shapeKind] || [s * rand(0.88, 1.02), s * rand(0.88, 1.02), s * rand(0.88, 1.02)];
+      const [bw, bh, bd] = bodySize;
+      if (shapeKind === 'circle') {
+        const ballR = Math.max(bw, bh, bd) / 2;
+        body.__spawnLift = ballR;
+        addMesh(new THREE.SphereGeometry(ballR, 16, 12), ballMat, 0, 0, 0);
+        addPrizeShape(body, new CANNON.Sphere(ballR), 0, 0, 0);
+      } else {
+        body.__spawnLift = Math.max(bw, bh, bd) * 0.52;
+        addMesh(new THREE.BoxGeometry(bw, bh, bd), mainMat, 0, 0, 0);
+        addPrizeShape(body, new CANNON.Box(new CANNON.Vec3(bw / 2, bh / 2, bd / 2)), 0, 0, 0);
+      }
+
+      body.updateMassProperties();
+      return { mesh: group, body };
+    }
+
+    function isSpawnBlocked(x, z) {
+      const buffer = 0.65;
+      const x0 = DROP_ZONE.x - CHUTE.holeHalfX - buffer;
+      const x1 = DROP_ZONE.x + CHUTE.holeHalfX + buffer;
+      const z0 = DROP_ZONE.z - CHUTE.holeHalfZ - buffer;
+      const z1 = DROP_ZONE.z + CHUTE.holeHalfZ + buffer;
+      return x >= x0 && x <= x1 && z >= z0 && z <= z1;
+    }
+
+    function createPrize(overrideY, spawnX, spawnZ, resetSpawn) {
+      const idx = prizes.length, color = COLORS[idx % COLORS.length];
+      // Minimum prize size is now 3x larger than the original base.
+      const s = 0.84 + Math.random() * 0.18;
+      const mass = 0.12 + Math.random() * 0.28; // 0.12–0.40 kg; grip needed to hold = mass/0.40
+      const prizeType = nextPrizeStyle();
+      const { mesh, body } = makePlushPrize(prizeType, s, color, mass);
       body.sleepSpeedLimit = 0.12;
       body.sleepTimeLimit = 0.8;
-      // Keep spawn Y well below claw dock height (~3.25) so prizes never fall onto the claw at load
-      const spY = overrideY !== undefined ? overrideY : FLOOR_Y + 0.35 + Math.random() * 0.55;
-      body.position.set((Math.random() - 0.5) * (CAB.w - 1.4), spY, (Math.random() - 0.5) * (CAB.d - 1.4));
-      body.quaternion.setFromEuler(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+      // Spawn only inside a reachable zone so prizes do not start in impossible wall strips.
+      const spY = overrideY !== undefined ? overrideY : FLOOR_Y + (body.__spawnLift || 0.6) + 0.06;
+      const px = spawnX !== undefined ? spawnX : 0;
+      const pz = spawnZ !== undefined ? spawnZ : 0;
+      body.position.set(px, spY, pz);
+      body.quaternion.setFromEuler(0, resetSpawn ? 0 : Math.random() * Math.PI * 2, 0);
+      body.velocity.setZero();
+      body.angularVelocity.setZero();
+      body.force.setZero();
+      body.torque.setZero();
       world.addBody(body); scene.add(mesh);
       prizes.push({ mesh, body, mass });
     }
-    function spawnPrizes() { prizes.forEach(p => { scene.remove(p.mesh); world.removeBody(p.body); }); prizes.length = 0; for (let i = 0; i < PRIZE_N; i++) createPrize(); }
+    const RESET_SPAWN_DURATION = 1000;
+    let resetSpawnTimers = [];
+    function clearResetSpawnTimers() {
+      resetSpawnTimers.forEach(id => clearTimeout(id));
+      resetSpawnTimers = [];
+    }
+    function scheduleResetPrize(spawnX, spawnZ, delay, resetSpawn) {
+      const timerId = setTimeout(() => {
+        createPrize(undefined, spawnX, spawnZ, resetSpawn);
+        resetSpawnTimers = resetSpawnTimers.filter(id => id !== timerId);
+      }, delay);
+      resetSpawnTimers.push(timerId);
+    }
+    function spawnPrizes() {
+      clearResetSpawnTimers();
+      prizes.forEach(p => { scene.remove(p.mesh); world.removeBody(p.body); });
+      prizes.length = 0;
+      const slots = [];
+      const spawnHalfX = hw - PRIZE_SPAWN_MARGIN;
+      const spawnHalfZ = hd - PRIZE_SPAWN_MARGIN;
+      for (let pass = 0; pass < 5 && slots.length < PRIZE_N; pass++) {
+        const minDist = 2.0 * Math.pow(0.86, pass);
+        const minDistSq = minDist * minDist;
+        for (let tries = 0; tries < 1200 && slots.length < PRIZE_N; tries++) {
+          const sx = (Math.random() * 2 - 1) * spawnHalfX;
+          const sz = (Math.random() * 2 - 1) * spawnHalfZ;
+          if (isSpawnBlocked(sx, sz)) continue;
+          let overlap = false;
+          for (let i = 0; i < slots.length; i++) {
+            const dx = sx - slots[i][0];
+            const dz = sz - slots[i][1];
+            if (dx * dx + dz * dz < minDistSq) {
+              overlap = true;
+              break;
+            }
+          }
+          if (!overlap) slots.push([sx, sz]);
+        }
+      }
+      while (slots.length < PRIZE_N) {
+        const sx = (Math.random() * 2 - 1) * spawnHalfX;
+        const sz = (Math.random() * 2 - 1) * spawnHalfZ;
+        if (!isSpawnBlocked(sx, sz)) slots.push([sx, sz]);
+      }
+      const spawnStep = PRIZE_N > 1 ? RESET_SPAWN_DURATION / (PRIZE_N - 1) : 0;
+      for (let i = 0; i < PRIZE_N; i++) {
+        const slot = slots[i];
+        scheduleResetPrize(slot[0], slot[1], i * spawnStep, true);
+      }
+    }
     function addPrize() { createPrize(RAIL_Y - 0.4); }
     spawnPrizes();
 
@@ -601,14 +741,44 @@
     const _stab = new CANNON.Vec3();
 
     function updateCarrierMotor(targetVX, targetVZ, dt, accel, decel) {
+      const maxX = hw - CARRIER_EDGE_MARGIN;
+      const maxZ = hd - CARRIER_EDGE_MARGIN;
+
+      // Soft-limit velocity as we approach rail ends so motion glides into limits
+      // and keeps sliding smoothly on the other axis.
+      const scaleToEdge = (pos, target, max, band) => {
+        if (target > 0) return target * clamp((max - pos) / band, 0, 1);
+        if (target < 0) return target * clamp((max + pos) / band, 0, 1);
+        return 0;
+      };
+      targetVX = scaleToEdge(cs.carrierX, targetVX, maxX, CARRIER_SOFT_EDGE_BAND);
+      targetVZ = scaleToEdge(cs.carrierZ, targetVZ, maxZ, CARRIER_SOFT_EDGE_BAND);
+
       cs.carCmdVX = approach(cs.carCmdVX, targetVX, CAR_JERK * dt);
       cs.carCmdVZ = approach(cs.carCmdVZ, targetVZ, CAR_JERK * dt);
       const ax = (Math.sign(cs.carVX) !== Math.sign(cs.carCmdVX) && Math.abs(cs.carVX) > 0.06) ? decel : accel;
       const az = (Math.sign(cs.carVZ) !== Math.sign(cs.carCmdVZ) && Math.abs(cs.carVZ) > 0.06) ? decel : accel;
       cs.carVX = approach(cs.carVX, cs.carCmdVX, ax * dt);
       cs.carVZ = approach(cs.carVZ, cs.carCmdVZ, az * dt);
-      cs.carrierX = clamp(cs.carrierX + cs.carVX * dt, -(hw - 1.5), hw - 1.5);
-      cs.carrierZ = clamp(cs.carrierZ + cs.carVZ * dt, -(hd - 1.5), hd - 1.5);
+      cs.carrierX = clamp(cs.carrierX + cs.carVX * dt, -maxX, maxX);
+      cs.carrierZ = clamp(cs.carrierZ + cs.carVZ * dt, -maxZ, maxZ);
+
+      // When one axis saturates at the rail limit, cancel only that outward drive
+      // so the other axis can keep moving immediately.
+      if (cs.carrierX >= maxX - CARRIER_LIMIT_EPS && cs.carVX > 0) {
+        cs.carVX = 0;
+        if (cs.carCmdVX > 0) cs.carCmdVX = 0;
+      } else if (cs.carrierX <= -maxX + CARRIER_LIMIT_EPS && cs.carVX < 0) {
+        cs.carVX = 0;
+        if (cs.carCmdVX < 0) cs.carCmdVX = 0;
+      }
+      if (cs.carrierZ >= maxZ - CARRIER_LIMIT_EPS && cs.carVZ > 0) {
+        cs.carVZ = 0;
+        if (cs.carCmdVZ > 0) cs.carCmdVZ = 0;
+      } else if (cs.carrierZ <= -maxZ + CARRIER_LIMIT_EPS && cs.carVZ < 0) {
+        cs.carVZ = 0;
+        if (cs.carCmdVZ < 0) cs.carCmdVZ = 0;
+      }
     }
 
     function getStabilizerGains() {
@@ -892,6 +1062,8 @@
           cs.grabTimer -= dt;
           cs.grabDrive = Math.max(0, cs.grabDrive - PRONG_CLOSE_SPD * dt);
           const { prizeClamp, solidClamp, depth } = scanProngContacts();
+          const hasSolidBlock = solidClamp[0] || solidClamp[1] || solidClamp[2] || solidClamp[3];
+          const maxSqueezeDepth = 0.018;
           let settled = true;
           for (let i = 0; i < 4; i++) {
             const target = cs.grabDrive;
@@ -902,10 +1074,14 @@
               // prong respects the prize surface. A movable prize gets scooped inward
               // (it yields, overlap stays small, the prong keeps traveling); a prize
               // that cannot move stalls the prong at a firm, invisible ~0.04 press.
-              if (depth[i] < 0.04) {
+              if (depth[i] < maxSqueezeDepth) {
                 const next = Math.max(target, cs.openT[i] - PRONG_CONTACT_CLOSE_SPD * dt);
                 if (next < cs.openT[i] - 1e-4) settled = false;
                 cs.openT[i] = next;
+              } else if (hasSolidBlock) {
+                // Anti-crush: if any finger is blocked by static geometry, do not
+                // keep forcing the opposite fingers into a trapped prize.
+                cs.openT[i] = Math.min(1, cs.openT[i] + 0.16 * dt);
               }
             } else {
               const next = Math.max(target, cs.openT[i] - PRONG_CLOSE_SPD * dt);

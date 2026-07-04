@@ -80,6 +80,10 @@ const T_MAX = 170                            // Winch stall force in N
 const GRIP_DEC = 0.0022                      // Swing-shake grip loss factor
 const PAYOUT_EVERY = 10                      // Every Nth play is a full-strength bonus play (counter, not dice)
 const CARRY_STEP = 0.02                      // Voltage step-down rate to the carry level at the top
+const CARRIER_EDGE_MARGIN = 1.20             // Max rail inset from cabinet wall (prevents wall snagging)
+const CARRIER_LIMIT_EPS = 1e-4               // Rail edge epsilon for axis anti-stall handling
+const CARRIER_SOFT_EDGE_BAND = 0.40          // Edge slowdown band for smooth axis movement at rail limits
+const PRIZE_SPAWN_MARGIN = 1.00              // Spawn inset matched to reachable envelope
 const DROP_ZONE = { x: -(CAB.w/2 - 1.8), z: (CAB.d/2 - 1.8) }  // Bottom-left corner zone
 const CHUTE = { holeHalfX: 1.44, holeHalfZ: 1.44, shaftDepth: 2.35, binHeight: 0.86 }
 const PRIZE_N = 16                           // Prizes on reset/spawn
@@ -216,10 +220,12 @@ else                    { openT[i] = max(grabDrive, openT[i] - PRONG_CLOSE_SPD *
 openT[i] = mix(openT[i], average(openT[]), 0.14);  // linked mechanism feel
 ```
 
+Current squeeze depth cap is tighter (`depth < 0.018`) and if any prong is blocked by static geometry, prize-clamping prongs relax slightly to avoid crushing a grabbed prize into cabinet walls.
+
 `scanProngContacts()` classifies each prong's contacts by the other body's mass: prize (`mass > 0`) vs static (floor/fence), counting only contacts whose normal points inward or vertically (`dot(n, r_horizontal) < 0.2`). For prize contacts it also measures the deepest overlap along the contact normal (`depth[i]`).
 
 - **Static bodies: hard stall.** The prong shapes are kinematic — closing into the fence welds the claw in place via penetration friction. Symptom: claw pinned with huge cable stretch and `vy = 0.00`.
-- **Prizes: depth-limited squeeze.** The prong keeps closing only while barely touching (overlap < 0.04), so it visually respects the prize surface. A movable prize yields and gets scooped inward — overlap stays small, the prong keeps traveling; a prize that cannot move stalls the prong at a firm, invisible press. (Don't replace this with a fixed travel budget: too tight and prongs freeze wide open at the first neighbor-brush in a pile; too loose and they sink visibly into prize bodies.)
+- **Prizes: depth-limited squeeze.** The prong keeps closing only while barely touching (overlap < 0.018), so it visually respects the prize surface. A movable prize yields and gets scooped inward — overlap stays small, the prong keeps traveling; a prize that cannot move stalls the prong at a firm, invisible press. Anti-crush relaxation prevents opposite fingers from forcing a trapped prize into walls.
 
 ### Rising: Overload Relief
 
@@ -283,14 +289,17 @@ A held prize must stay inside the basket volume. If it leaves it for 20 consecut
 ## Prize System
 
 ```javascript
-const s = 0.22 + Math.random() * 0.17;           // every 4th prize a sphere, rest boxes
+const s = 0.84 + Math.random() * 0.18;           // 3x larger minimum block prize size
+const style = nextPrizeStyle();                  // randomized prize family: 5 square / 5 rectangular / 5 circle variants
 const mass = 0.12 + Math.random() * 0.28;        // grip needed to hold = mass / 0.40
 body.linearDamping = 0.28;
 body.angularDamping = 0.34;
 body.sleepSpeedLimit = 0.12;
 ```
 
-Prize objects in `prizes[]`: `{ mesh, body, mass }`.
+Prize objects in `prizes[]`: `{ mesh, body, mass }` with randomized square and rectangular families per spawn, plus a dedicated circle family; each family has five style variants and each prize gets its own randomized dimensions. Square and rectangular prizes are plain boxes with no extra appendages, while circle prizes are pure spheres. Reset spawns are lifted just above the floor by each body's actual height, start with zero linear and angular velocity, and stay axis-aligned.
+
+Spawn positions are randomized across the reachable floor and then spawned over about 1 second on reset; they are rejected if they overlap the drop opening or its rim, and spacing checks reduce immediate overlaps.
 
 ### Drop Zone Scoring
 
@@ -302,7 +311,7 @@ if (pos.y < CHUTE.binFloorY + 0.33
   → remove prize, score++, flashScore()
 ```
 
-Scoring is physical and depth-gated — a released prize must pass through the floor opening (surrounded by a square wall lip), descend the shaft, and reach the lower bin before it counts.
+Scoring is physical and depth-gated — a released prize must pass through the floor opening (surrounded by a tall square wall lip), descend the shaft, and reach the lower bin before it counts.
 
 ---
 
@@ -368,12 +377,12 @@ updateHUD(); render();
 |-------|----------|
 | Claw spinning from impacts | `fixedRotation = true`; tilt is visual, from cable angle |
 | Claw welded to the static fence | Prong closing hard-stalls on static-body contact (kinematic shapes must not penetrate statics) |
-| Prongs freeze wide open in piles | Prize contact only *slows* closing (0.003/frame while overlap < 0.04) — a hard stall on prize contact freezes them at first neighbor-brush |
-| Prongs sink into prize bodies | Depth-limited squeeze: closing stops once contact overlap reaches 0.04 |
+| Prongs freeze wide open in piles | Prize contact slows closing with linked drive; static-block anti-crush relaxes trapped fingers instead of forcing penetration |
+| Prongs sink into prize bodies | Depth-limited squeeze cap tightened to ~0.018 overlap |
 | Cable visibly stretches in hard swings | `T_MAX` (150) kept above peak swing tension ≈3·m·g ≈ 88 N; `K_CABLE = 1200` |
 | Claw feels weightless / swings forever | Mass 3.0 kg + `SWING_DAMP = 1.6` — swing dies within a few periods |
 | Prongs freeze at openT ≈ 0.79 at full depth | `BOTTOM_Y` clears the prong-tip arc's mid-sweep bottom (≈1.66), not the closed depth (≈1.6) |
-| Cam lock on floor-seated prizes | Claw–prize friction kept moderate (1.5 base) + overload relief + motor strain |
+| Cam lock on floor-seated prizes | Claw–prize friction kept moderate (1.2 base) + overload relief + motor strain |
 | Claw jammed in a compacted pile forever | Motor strain: `tCap` escalates 2 N/frame to 600 N while relief is active |
 | Snag explosion on break-free | Cable tension capped at `T_MAX = 150 N`; reel-hold caps stretch at 0.2 |
 | Claw slingshots into the rail on rise | Reel-hold: winch pauses reeling while stretch > 0.2 |
@@ -392,7 +401,7 @@ updateHUD(); render();
 
 ## Cabinet Physics Walls
 
-Six static boxes (floor, ceiling, four walls) just outside the visible cabinet, plus four static fence bars around the drop zone. The wireframe cabinet mesh is decorative.
+Six static boxes (floor, ceiling, four walls) just outside the visible cabinet, plus square rim/shaft/bin walls around the drop hole. The wireframe cabinet mesh is decorative.
 
 ---
 

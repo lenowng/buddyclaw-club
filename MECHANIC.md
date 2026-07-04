@@ -20,6 +20,12 @@ The carrier uses a motor profile with command smoothing, acceleration limits, an
 
 While moving quickly, the claw now damps out shake more aggressively, so it tracks the gantry with a heavy crane-like lag instead of vibrating side to side.
 
+The rail limits are tuned to let the carrier approach the cabinet walls more closely, so wall-adjacent prizes remain playable.
+
+At rail limits, the controller now cancels only the blocked-axis drive, so reaching the X end no longer freezes movement on the other axis.
+
+Rail ends are now soft-limited, so motion eases into the boundary instead of hard-stopping and feels smooth when transitioning to the other axis.
+
 In its resting state the claw is docked near the top of the cabinet.
 
 ---
@@ -28,11 +34,17 @@ In its resting state the claw is docked near the top of the cabinet.
 
 A square-walled opening in the bottom-left corner of the floor. The opening is doubled in size, with a vertical shaft and deeper collection bin underneath. Prizes are only scored after they physically fall through the hole, travel down the shaft, and enter the lower bin volume.
 
+The square wall around the hole is intentionally 2x taller than the low rim used earlier, so drops are guided in and prizes are less likely to hop back out at the rim.
+
 ---
 
 ## Prizes
 
-Sixteen prizes are scattered across the cabinet floor at the start. They come in two shapes — boxes and spheres — in various colors. They have physical weight: they stack on each other, roll, and bounce. Each prize has a slightly different size and mass. Heavier prizes are harder to hold.
+Sixteen prizes are placed across the cabinet floor at the start. Their shapes are randomized across square and rectangular block families with different proportions, plus a separate circle prize family, so the cabinet reads more like a stack of arcade boxes than plush toys. There are five variants for each shape family, and each prize gets its own randomized dimensions. The box prizes are plain boxes with no extra appendages, while the circle prizes are pure spheres. Heavier prizes are harder to hold.
+
+When prizes are spawned, the game randomizes their positions across the reachable floor and then spawns them over about 1 second on reset. The game still rejects any position that would start over the drop opening or its rim, and it applies spacing checks so random prizes do not begin in heavy overlap. Each prize also starts just above the floor at its own safe height, with no initial spin or push, and reset spawns stay axis-aligned.
+
+Spawn placement stays inside a reachable play zone, preventing impossible starts where prizes sit in a thin strip the claw can never physically reach.
 
 Prizes added mid-game with P drop from the top of the cabinet and fall under gravity.
 
@@ -56,7 +68,7 @@ The drop does not go to a fixed depth. The claw stops where it actually lands: o
 
 ### 3. Grabbing
 
-The prongs close around whatever is beneath the claw. They are mechanically linked by a shared close-drive, so they move in sync like a real four-finger linkage, but each finger can still stall locally on contact. A free prong sweeps shut quickly and fully. A prong pressing against a prize squeezes exactly to the surface and no further, shoving lighter neighbors aside as it curls. Prizes get nudged, scooped, or squeezed physically; nothing is scripted. As soon as every prong has either closed fully or seated against something, the claw gives a short squeeze and lifts.
+The prongs close around whatever is beneath the claw. They are mechanically linked by a shared close-drive, so they move in sync like a real four-finger linkage, but each finger can still stall locally on contact. A free prong sweeps shut quickly and fully. A prong pressing against a prize squeezes to the surface with a tight penetration cap, shoving lighter neighbors aside as it curls. If one side is blocked by static structure, the opposite clamping fingers relax slightly to avoid forcing the prize into walls. Prizes get nudged, scooped, or squeezed physically; nothing is scripted. As soon as every prong has either closed fully or seated against something, the claw gives a short squeeze and lifts.
 
 ### 4. Rising and Transport
 
